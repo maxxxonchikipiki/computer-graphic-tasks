@@ -1,0 +1,291 @@
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <vector>
+
+struct Color {
+    unsigned char r, g, b;
+};
+
+struct Image {
+    int width, height;
+    unsigned char* pixels;
+};
+
+struct Segment {
+    double x0, y0, x1, y1;
+};
+
+struct Rect {
+    int xmin, ymin, xmax, ymax;
+};
+
+const Color WHITE = {255, 255, 255};
+const Color BLUE  = {40, 80, 210};
+const Color RED   = {220, 40, 40};
+const Color BLACK = {0, 0, 0};
+
+void clearImage(Image& image, Color color) {
+    for (int y = 0; y < image.height; ++y) {
+        for (int x = 0; x < image.width; ++x) {
+            const int i = 3 * (y * image.width + x);
+            image.pixels[i] = color.b;
+            image.pixels[i + 1] = color.g;
+            image.pixels[i + 2] = color.r;
+        }
+    }
+}
+
+void putPixel(Image& image, int x, int y, Color color) {
+    if (x < 0 || x >= image.width || y < 0 || y >= image.height) {
+        return;
+    }
+    const int i = 3 * (y * image.width + x);
+    image.pixels[i] = color.b;
+    image.pixels[i + 1] = color.g;
+    image.pixels[i + 2] = color.r;
+}
+
+
+void drawLine(Image& image, int x0, int y0, int x1, int y1, Color color) {
+    const int dx = std::abs(x1 - x0);
+    const int dy = std::abs(y1 - y0);
+    const int sx = (x1 >= x0) ? 1 : -1;
+    const int sy = (y1 >= y0) ? 1 : -1;
+
+    int x = x0;
+    int y = y0;
+    putPixel(image, x, y, color);
+
+    if (dx >= dy) {
+        int p = 2 * dy - dx;
+        for (int i = 0; i < dx; ++i) {
+            x += sx;
+            if (p >= 0) {
+                y += sy;
+                p -= 2 * dx;
+            }
+            p += 2 * dy;
+            putPixel(image, x, y, color);
+        }
+    } else {
+        int p = 2 * dx - dy;
+        for (int i = 0; i < dy; ++i) {
+            y += sy;
+            if (p >= 0) {
+                x += sx;
+                p -= 2 * dy;
+            }
+            p += 2 * dx;
+            putPixel(image, x, y, color);
+        }
+    }
+}
+
+void drawSegment(Image& image, const Segment& s, Color color) {
+    drawLine(image,
+        static_cast<int>(std::lround(s.x0)),
+        static_cast<int>(std::lround(s.y0)),
+        static_cast<int>(std::lround(s.x1)),
+        static_cast<int>(std::lround(s.y1)), color);
+}
+
+void drawWindow(Image& image, const Rect& r) {
+    drawLine(image, r.xmin, r.ymin, r.xmax, r.ymin, BLACK);
+    drawLine(image, r.xmax, r.ymin, r.xmax, r.ymax, BLACK);
+    drawLine(image, r.xmax, r.ymax, r.xmin, r.ymax, BLACK);
+    drawLine(image, r.xmin, r.ymax, r.xmin, r.ymin, BLACK);
+}
+
+enum OutCode {
+    INSIDE = 0,
+    LEFT   = 1,
+    RIGHT  = 2,
+    TOP    = 4,
+    BOTTOM = 8
+};
+
+int getOutCode(double x, double y, const Rect& r) {
+    int code = INSIDE;
+    if (x < r.xmin) code |= LEFT;
+    if (x > r.xmax) code |= RIGHT;
+    if (y < r.ymin) code |= TOP;
+    if (y > r.ymax) code |= BOTTOM;
+    return code;
+}
+
+
+bool clipCohenSutherland(Segment& s, const Rect& r) {
+    int code0 = getOutCode(s.x0, s.y0, r);
+    int code1 = getOutCode(s.x1, s.y1, r);
+
+    if ((code0 | code1) == 0) return true;
+    if ((code0 & code1) != 0) return false;
+
+    const int boundaries[4] = {TOP, BOTTOM, RIGHT, LEFT};
+    for (int i = 0; i < 4; ++i) {
+        const int side = boundaries[i];
+        code0 = getOutCode(s.x0, s.y0, r);
+        code1 = getOutCode(s.x1, s.y1, r);
+
+        const bool outside0 = (code0 & side) != 0;
+        const bool outside1 = (code1 & side) != 0;
+
+        if (!outside0 && !outside1) continue;
+        if (outside0 && outside1) return false;
+
+        double x, y;
+        if (side == TOP || side == BOTTOM) {
+            y = (side == TOP) ? r.ymin : r.ymax;
+            x = s.x0 + (s.x1 - s.x0) * (y - s.y0) / (s.y1 - s.y0);
+        } else {
+            x = (side == RIGHT) ? r.xmax : r.xmin;
+            y = s.y0 + (s.y1 - s.y0) * (x - s.x0) / (s.x1 - s.x0);
+        }
+
+        if (outside0) {
+            s.x0 = x;
+            s.y0 = y;
+        } else {
+            s.x1 = x;
+            s.y1 = y;
+        }
+    }
+
+    return getOutCode(s.x0, s.y0, r) == INSIDE &&
+           getOutCode(s.x1, s.y1, r) == INSIDE;
+}
+
+void writeLE16(std::ofstream& out, std::uint16_t value) {
+    out.put(static_cast<char>(value & 255));
+    out.put(static_cast<char>((value >> 8) & 255));
+}
+
+void writeLE32(std::ofstream& out, std::uint32_t value) {
+    for (int i = 0; i < 4; ++i) {
+        out.put(static_cast<char>((value >> (8 * i)) & 255));
+    }
+}
+
+bool saveBMP(const char* filename, const Image& image) {
+    std::ofstream out(filename, std::ios::binary);
+    if (!out) return false;
+
+    const std::uint32_t rowSize = 3u * image.width;
+    const std::uint32_t padding = (4 - rowSize % 4) % 4;
+    const std::uint32_t pixelDataSize = (rowSize + padding) * image.height;
+    const std::uint32_t fileSize = 14 + 40 + pixelDataSize;
+
+    out.put('B'); out.put('M');
+    writeLE32(out, fileSize);
+    writeLE16(out, 0); writeLE16(out, 0);
+    writeLE32(out, 54);
+
+    writeLE32(out, 40);
+    writeLE32(out, static_cast<std::uint32_t>(image.width));
+    writeLE32(out, static_cast<std::uint32_t>(image.height));
+    writeLE16(out, 1);
+    writeLE16(out, 24);
+    writeLE32(out, 0);
+    writeLE32(out, pixelDataSize);
+    writeLE32(out, 2835); writeLE32(out, 2835);
+    writeLE32(out, 0); writeLE32(out, 0);
+
+    const char zeroes[3] = {0, 0, 0};
+    for (int y = image.height - 1; y >= 0; --y) {
+        out.write(reinterpret_cast<const char*>(image.pixels + 3 * y * image.width), rowSize);
+        out.write(zeroes, padding);
+    }
+    return out.good();
+}
+
+Image createImage(int width, int height) {
+    Image image = {width, height, new unsigned char[3u * width * height]};
+    return image;
+}
+
+void destroyImage(Image& image) {
+    delete[] image.pixels;
+    image.pixels = nullptr;
+}
+
+int main() {
+    int width, height;
+
+    std::cout << "Введите ширину изображения: ";
+    if (!(std::cin >> width) || width <= 0 || width > 10000) {
+        std::cerr << "Ошибка: ширина должна быть от 1 до 10000.\n";
+        return 1;
+    }
+
+    std::cout << "Введите высоту изображения: ";
+    if (!(std::cin >> height) || height <= 0 || height > 10000 ||
+        static_cast<long long>(width) * height > 20000000) {
+        std::cerr << "Ошибка: недопустимая высота или слишком большое изображение.\n";
+        return 1;
+    }
+
+    Rect window;
+    std::cout << "Введите координаты окна отсечения (xmin ymin xmax ymax): ";
+    if (!(std::cin >> window.xmin >> window.ymin >> window.xmax >> window.ymax) ||
+        window.xmin < 0 || window.ymin < 0 ||
+        window.xmax >= width || window.ymax >= height ||
+        window.xmin >= window.xmax || window.ymin >= window.ymax) {
+        std::cerr << "Ошибка: окно должно находиться внутри изображения, "
+                     "xmin < xmax и ymin < ymax.\n";
+        return 1;
+    }
+
+    int count;
+    std::cout << "Введите количество отрезков: ";
+    if (!(std::cin >> count) || count < 1 || count > 10000) {
+        std::cerr << "Ошибка: количество отрезков должно быть от 1 до 10000.\n";
+        return 1;
+    }
+
+    std::vector<Segment> segments(count);
+    for (int i = 0; i < count; ++i) {
+        std::cout << "Отрезок " << i + 1 << " (x0 y0 x1 y1): ";
+        Segment& s = segments[i];
+        if (!(std::cin >> s.x0 >> s.y0 >> s.x1 >> s.y1) ||
+            !std::isfinite(s.x0) || !std::isfinite(s.y0) ||
+            !std::isfinite(s.x1) || !std::isfinite(s.y1) ||
+            s.x0 < 0 || s.x0 > width - 1 ||
+            s.x1 < 0 || s.x1 > width - 1 ||
+            s.y0 < 0 || s.y0 > height - 1 ||
+            s.y1 < 0 || s.y1 > height - 1) {
+            std::cerr << "Ошибка: координаты отрезка должны находиться "
+                         "в пределах изображения.\n";
+            return 1;
+        }
+    }
+
+    Image image = createImage(width, height);
+    clearImage(image, WHITE);
+
+    for (int i = 0; i < count; ++i) {
+        drawSegment(image, segments[i], BLUE);
+    }
+    drawWindow(image, window);
+    const bool originalSaved = saveBMP("original.bmp", image);
+
+    clearImage(image, WHITE);
+    for (int i = 0; i < count; ++i) {
+        Segment clipped = segments[i];
+        if (clipCohenSutherland(clipped, window)) {
+            drawSegment(image, clipped, RED);
+        }
+    }
+    drawWindow(image, window);
+    const bool clippedSaved = saveBMP("clipped.bmp", image);
+    destroyImage(image);
+
+    if (!originalSaved || !clippedSaved) {
+        std::cerr << "Не удалось записать BMP-файлы.\n";
+        return 1;
+    }
+    std::cout << "Созданы файлы original.bmp и clipped.bmp\n";
+    return 0;
+}
